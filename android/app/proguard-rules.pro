@@ -1,0 +1,3 @@
+-keep class com.logosforgestudios.rustudio.RustudioActivity { *; }
+-keep class com.logosforgestudios.rustudio.RustudioDocumentsProvider { *; }
+-keep class com.logosforgestudios.rustudio.DiscordPresenceService { *; }

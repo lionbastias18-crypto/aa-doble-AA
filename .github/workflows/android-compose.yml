@@ -1,0 +1,152 @@
+name: Android Compose UI Build
+
+on:
+  push:
+    branches: [compose-ui]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-compose-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  XBUILD_REV: e67b501cbe0e9ca5436c223aa7ec0fe5e27544d1
+
+jobs:
+  build-native-arm64:
+    name: Build Rust Engine (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-33 build-tools;35.0.0"
+
+      - name: Set up Rust (arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev zstd
+
+      - name: Cache Cargo & xbuild NDK
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release-arm64
+          workspaces: ". -> target/x/release/android/arm64/cargo"
+          cache-directories: |
+            ~/.cache/x
+
+      - name: Cache xbuild binary
+        id: xbuild-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/x
+          key: xbuild-${{ runner.os }}-${{ env.XBUILD_REV }}
+
+      - name: Install xbuild
+        if: steps.xbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --git https://github.com/rust-mobile/xbuild --rev "$XBUILD_REV" xbuild
+
+      - name: Build arm64 Rust engine
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          set -euo pipefail
+          x build -p rustudio-android --platform android --arch arm64 --format apk --release
+          mkdir -p dist/jniLibs/arm64-v8a
+          unzip -o -j target/x/release/android/rustudio-android.apk "lib/arm64-v8a/librustudio_android.so" -d dist/jniLibs/arm64-v8a
+          ls -lh dist/jniLibs/arm64-v8a/librustudio_android.so
+
+      - name: Upload arm64 native engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-native-arm64
+          path: dist/jniLibs/arm64-v8a/librustudio_android.so
+          if-no-files-found: error
+          retention-days: 1
+
+  build-compose-apk:
+    name: Build Compose Gothic APK (arm64)
+    needs: [build-native-arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Download arm64 native engine
+        uses: actions/download-artifact@v4
+        with:
+          name: compose-native-arm64
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Fetch offline Great Vibes cursive font
+        run: |
+          mkdir -p android/app/src/main/res/font android/app/src/main/res/drawable
+          cp assets/icons/rustudio-512.png android/app/src/main/res/drawable/ic_launcher.png
+          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/greatvibes/GreatVibes-Regular.ttf -o android/app/src/main/res/font/great_vibes.ttf
+          ls -lh android/app/src/main/res/font/great_vibes.ttf
+
+      - name: Assemble Compose Release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Sign & align Compose APK
+        env:
+          SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
+        run: |
+          set -euo pipefail
+          ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          UNSIGNED="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          mkdir -p dist/out
+          "$ZIPALIGN" -f -P 16 4 "$UNSIGNED" dist/out/rustudio-compose-arm64-aligned.apk
+          if [ -n "${SIGNING_PEM:-}" ]; then
+            printf '%s\n' "$SIGNING_PEM" > /tmp/signing.pem
+            openssl pkcs12 -export -in /tmp/signing.pem -inkey /tmp/signing.pem -out /tmp/signing.p12 -name rustudio -passout pass:rustudio
+            "$APKSIGNER" sign --ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:rustudio --out dist/out/rustudio-compose-arm64.apk dist/out/rustudio-compose-arm64-aligned.apk
+          else
+            keytool -genkeypair -v -keystore /tmp/debug.jks -storepass android -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Rustudio"
+            "$APKSIGNER" sign --ks /tmp/debug.jks --ks-pass pass:android --out dist/out/rustudio-compose-arm64.apk dist/out/rustudio-compose-arm64-aligned.apk
+          fi
+          ls -lh dist/out/rustudio-compose-arm64.apk
+
+      - name: Upload Compose Gothic APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-compose-gothic-arm64-apk
+          path: dist/out/rustudio-compose-arm64.apk
+          if-no-files-found: error
+          retention-days: 14
